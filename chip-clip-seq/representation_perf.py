@@ -8,6 +8,8 @@ import glob
 import os
 import sys
 
+from data_orientation import archived_channels_last
+
 f_dir = sys.argv[1]
 output_dir = sys.argv[2]
 model_name = sys.argv[3]
@@ -24,6 +26,7 @@ test_auroc = []
 test_accuracy = []
 tf_list = []
 model_list = []
+evaluation_protocols = []
 
 #model setup
 def chip_cnn(input_shape,output_shape):
@@ -96,10 +99,26 @@ for file in file_list:
 
     #load dataset into TF dataset form
     data = h5py.File(file,'r')   
+    x_train = data['x_train'][()]
+    x_valid = data['x_valid'][()]
+    x_test = data['x_test'][()]
+    archive_layout = [
+        values.ndim == 3 and values.shape[1:] == (4, 200)
+        for values in (x_train, x_valid, x_test)
+    ]
+    if any(archive_layout) and not all(archive_layout):
+        raise AssertionError("ChIP splits use inconsistent tensor orientations")
+    if all(archive_layout):
+        x_train = archived_channels_last(x_train)
+        x_valid = archived_channels_last(x_valid)
+        x_test = archived_channels_last(x_test)
+        file_evaluation_protocol = "corrected_archive_channels_last"
+    else:
+        file_evaluation_protocol = "existing_embedding_layout"
     with tf.device("CPU"):
-        trainset = tf.data.Dataset.from_tensor_slices((data['x_train'][()],data['y_train'][()])).shuffle(256*4).batch(256)
-        validset = tf.data.Dataset.from_tensor_slices((data['x_valid'][()],data['y_valid'][()])).shuffle(256*4).batch(256)
-        testset = tf.data.Dataset.from_tensor_slices((data['x_test'][()],data['y_test'][()])).shuffle(256*4).batch(256)
+        trainset = tf.data.Dataset.from_tensor_slices((x_train,data['y_train'][()])).shuffle(256*4).batch(256)
+        validset = tf.data.Dataset.from_tensor_slices((x_valid,data['y_valid'][()])).shuffle(256*4).batch(256)
+        testset = tf.data.Dataset.from_tensor_slices((x_test,data['y_test'][()])).shuffle(256*4).batch(256)
     
     #model compile and training
     print('########Training ',tf_name, '########')
@@ -111,7 +130,7 @@ for file in file_list:
                                         save_best_only=True,
                                         mode = 'min',
                                         save_freq='epoch',)
-        model = chip_cnn((data['x_train'][0].shape),1)
+        model = chip_cnn(x_train[0].shape,1)
         model.compile(loss = loss,
                     metrics=['accuracy',auroc,aupr],
                     optimizer=optimizer)
@@ -129,14 +148,16 @@ for file in file_list:
         test_auroc.append(roc)
         test_aupr.append(pr)
         model_list.append(model_name)
+        evaluation_protocols.append(file_evaluation_protocol)
 
 ### collect result into csv
-df = pd.DataFrame(list(zip(tf_list, test_accuracy, test_auroc, test_aupr,model_list)),
-               columns =['TF','Accuracy','AUROC','AUPR','Model'])
+df = pd.DataFrame(
+    list(zip(tf_list, test_accuracy, test_auroc, test_aupr, model_list)),
+    columns=['TF', 'Accuracy', 'AUROC', 'AUPR', 'Model'],
+)
+df['Evaluation Protocol'] = evaluation_protocols
 
 df.to_csv('./result/eclip_result/'+model_name+'_perf.csv')
-
-
 
 
 
